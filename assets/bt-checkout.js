@@ -835,7 +835,9 @@
     // merchant-initiated charges, and off-session renewals don't need it).
     // Best-effort: a failure here never blocks the sale — the initial charge
     // still proceeds; recurring simply won't have a saved reference yet.
-    if (window.hsbtData && hsbtData.vip) {
+    // `saveCard` is "1" only for WooCommerce Subscriptions orders (opt-in
+    // setting); for those the server refuses the order if no token was saved.
+    if (window.hsbtData && (hsbtData.vip || String(hsbtData.saveCard) === "1")) {
       try {
         await createReusableToken();
       } catch (reusableError) {

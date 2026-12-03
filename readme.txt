@@ -5,7 +5,7 @@ Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.2
 WC requires at least: 7.0
-Stable tag: 0.3.7
+Stable tag: 0.3.8
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -44,6 +44,26 @@ token is only needed for a private repository, and it would ship to every store
 in plain text - which is why it is left empty by default.
 
 == Changelog ==
+
+= 0.3.8 =
+* Added optional WooCommerce Subscriptions support. New setting under
+  WooCommerce > Settings > Payments > High Star Payments: "WooCommerce
+  Subscriptions" (off by default). When it is on and the WooCommerce
+  Subscriptions plugin is active:
+  * The card option is shown for subscription products (it was hidden before).
+  * The customer's card is saved at checkout as a reusable Basis Theory token,
+    stored on the order and its subscriptions. Orders with nothing due today
+    (free trial) save the card without charging it.
+  * Renewal orders are charged automatically through the new High Star
+    endpoint /api/payments/renewal (same merchant account and fees), then marked
+    paid or failed so WooCommerce Subscriptions applies its normal retry rules.
+  * A failed renewal can be paid again at checkout with a new card, and that
+    card is used for the next renewals.
+  * High Star VIP recurring billing is skipped for these orders, so a
+    subscription is never billed twice.
+* No change when the setting is off: checkout, tokenization, idempotency,
+  VIP/recurring and the backend payload are exactly as in 0.3.7.
+* Classic checkout only; the WooCommerce Checkout block is not supported.
 
 = 0.3.7 =
 * Fixed disabled checkout card fields, especially on mobile Safari.

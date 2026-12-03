@@ -2,7 +2,7 @@
 /**
  * Plugin Name: High Star Payment Gateway
  * Description: WooCommerce custom payment gateway using Secure payment gateway configuration.
- * Version: 0.3.7
+ * Version: 0.3.8
  * Author: High Star Payments
  * Requires at least: 6.0
  * Requires PHP: 8.2
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
  * Plugin constants. Each guarded with defined() so a double-load cannot fatal.
  */
 if (!defined('HSBT_VERSION')) {
-    define('HSBT_VERSION', '0.3.7');
+    define('HSBT_VERSION', '0.3.8');
 }
 if (!defined('HSBT_PLUGIN_FILE')) {
     define('HSBT_PLUGIN_FILE', __FILE__);
@@ -85,6 +85,18 @@ function hsbt_init_gateway() {
         /** @var string Connected (merchant) account id. */
         public $connected_account_id;
 
+        /** @var string WooCommerce Subscriptions support enabled ('yes'/'no'). Off by default. */
+        public $wcs_enabled;
+
+        /**
+         * Order/subscription meta key holding the reusable Basis Theory card token
+         * saved at checkout for WooCommerce Subscriptions renewals.
+         */
+        const WCS_TOKEN_META = '_hsbt_reusable_token_id';
+
+        /** Renewal hooks are registered once per request even if the gateway is constructed again. */
+        private static $wcs_hooks_registered = false;
+
         public function __construct() {
             $this->id                 = 'hsbt_gateway';
             $this->method_title       = 'High Star Payments';
@@ -106,6 +118,41 @@ function hsbt_init_gateway() {
             $this->bt_public_key        = $this->get_option('bt_public_key');
             $this->bt_private_key       = $this->get_option('bt_private_key');
             $this->connected_account_id = $this->get_option('connected_account_id');
+
+            // WooCommerce Subscriptions support — NEW, opt-in. Only when the
+            // "WooCommerce Subscriptions" setting is on AND the WooCommerce
+            // Subscriptions plugin is active. When off, nothing below runs and the
+            // gateway behaves exactly as before.
+            $this->wcs_enabled = $this->get_option('wcs_enabled', 'no');
+            if ($this->wcs_support_active()) {
+                // Declaring 'subscriptions' is what stops WooCommerce Subscriptions
+                // from hiding this card option when a subscription is in the cart.
+                $this->supports = array_merge($this->supports, array(
+                    'subscriptions',
+                    'subscription_cancellation',
+                    'subscription_suspension',
+                    'subscription_reactivation',
+                    'subscription_amount_changes',
+                    'subscription_date_changes',
+                    'multiple_subscriptions',
+                ));
+
+                if (!self::$wcs_hooks_registered) {
+                    self::$wcs_hooks_registered = true;
+                    add_action(
+                        'woocommerce_scheduled_subscription_payment_' . $this->id,
+                        array($this, 'process_subscription_renewal'),
+                        10,
+                        2
+                    );
+                    add_action(
+                        'woocommerce_subscription_failing_payment_method_updated_' . $this->id,
+                        array($this, 'update_failing_payment_method'),
+                        10,
+                        2
+                    );
+                }
+            }
 
             add_action(
                 'woocommerce_update_options_payment_gateways_' . $this->id,
@@ -167,6 +214,14 @@ function hsbt_init_gateway() {
                 'connected_account_id' => array(
                     'title' => 'Account ID',
                     'type'  => 'text',
+                ),
+
+                'wcs_enabled' => array(
+                    'title'       => 'WooCommerce Subscriptions',
+                    'type'        => 'checkbox',
+                    'label'       => 'Enable WooCommerce Subscriptions support',
+                    'description' => 'Shows this card option for subscription products, saves the customer\'s card at checkout, and charges renewal orders automatically through High Star. Requires the WooCommerce Subscriptions plugin. Leave unchecked to keep the current behaviour.',
+                    'default'     => 'no',
                 ),
             );
         }
@@ -241,7 +296,340 @@ function hsbt_init_gateway() {
                 // additionally mints a reusable Basis Theory token for future
                 // charges. The server is the source of truth for VIP detection.
                 'vip'                  => $this->cart_has_vip_product() ? 1 : 0,
+                // WooCommerce Subscriptions (opt-in): also mint the reusable token
+                // so renewals can charge the saved card. '1' only when the option is
+                // on and the cart / order being paid contains a subscription.
+                'saveCard'             => $this->checkout_needs_saved_card() ? '1' : '0',
             ));
+        }
+
+        // -------------------------------------------------------------------
+        // WooCommerce Subscriptions support (opt-in, see `wcs_enabled`).
+        // -------------------------------------------------------------------
+
+        /** True only when the setting is on AND WooCommerce Subscriptions is active. */
+        private function wcs_support_active() {
+            return $this->wcs_enabled === 'yes'
+                && function_exists('wcs_order_contains_subscription')
+                && function_exists('wcs_get_subscriptions_for_order');
+        }
+
+        /**
+         * Whether an order belongs to WooCommerce Subscriptions (initial/parent,
+         * renewal, resubscribe or switch order). Always false when the option is off.
+         */
+        private function is_wcs_order($order) {
+            if (!$order || !$this->wcs_support_active()) {
+                return false;
+            }
+
+            return (bool) wcs_order_contains_subscription($order, 'any');
+        }
+
+        /**
+         * Whether the checkout being shown must save the card for renewals: the
+         * cart contains a subscription (or a subscription renewal), or the
+         * customer is paying a subscription order on the order-pay page.
+         */
+        private function checkout_needs_saved_card() {
+            if (!$this->wcs_support_active()) {
+                return false;
+            }
+
+            if (function_exists('is_wc_endpoint_url') && is_wc_endpoint_url('order-pay')) {
+                $order_id = absint(get_query_var('order-pay'));
+                $order    = $order_id ? wc_get_order($order_id) : false;
+                return $order ? $this->is_wcs_order($order) : false;
+            }
+
+            if (!function_exists('WC') || !WC()->cart) {
+                return false;
+            }
+
+            if (class_exists('WC_Subscriptions_Cart') && WC_Subscriptions_Cart::cart_contains_subscription()) {
+                return true;
+            }
+
+            return function_exists('wcs_cart_contains_renewal') && (bool) wcs_cart_contains_renewal();
+        }
+
+        /**
+         * Save the reusable card token on the order and on every subscription
+         * linked to it, so future renewals can charge it.
+         */
+        private function save_wcs_payment_token($order, $token_id) {
+            if (empty($token_id) || !$order) {
+                return;
+            }
+
+            $order->update_meta_data(self::WCS_TOKEN_META, $token_id);
+            $order->save();
+
+            foreach (wcs_get_subscriptions_for_order($order, array('order_type' => 'any')) as $subscription) {
+                $subscription->update_meta_data(self::WCS_TOKEN_META, $token_id);
+                $subscription->save();
+            }
+        }
+
+        /** The saved token for a renewal order: subscription first, then the order's own copy. */
+        private function get_wcs_renewal_token($renewal_order) {
+            if (function_exists('wcs_get_subscriptions_for_renewal_order')) {
+                foreach (wcs_get_subscriptions_for_renewal_order($renewal_order) as $subscription) {
+                    $token_id = $subscription->get_meta(self::WCS_TOKEN_META, true);
+                    if (!empty($token_id)) {
+                        return (string) $token_id;
+                    }
+                }
+            }
+
+            return (string) $renewal_order->get_meta(self::WCS_TOKEN_META, true);
+        }
+
+        /** First subscription id linked to a renewal order (for notes + metadata). */
+        private function get_wcs_renewal_subscription_id($renewal_order) {
+            if (function_exists('wcs_get_subscriptions_for_renewal_order')) {
+                foreach (wcs_get_subscriptions_for_renewal_order($renewal_order) as $subscription) {
+                    return (string) $subscription->get_id();
+                }
+            }
+
+            return '';
+        }
+
+        /** High Star renewal endpoint, derived from the checkout endpoint (same host). */
+        private function get_renewal_api_url() {
+            return str_replace('/api/payments/create', '/api/payments/renewal', $this->highstar_api_url);
+        }
+
+        /**
+         * WooCommerce Subscriptions → charge a renewal order.
+         * Hook: woocommerce_scheduled_subscription_payment_{gateway id}.
+         *
+         * Charges the card saved at checkout through High Star (merchant's Stripe
+         * account, normal fees) and marks the renewal order Paid or Failed.
+         * WooCommerce Subscriptions then activates the subscription or puts it on
+         * hold and runs its retry rules.
+         */
+        public function process_subscription_renewal($amount_to_charge, $renewal_order) {
+            if (!$renewal_order instanceof WC_Order) {
+                $renewal_order = wc_get_order($renewal_order);
+            }
+            if (!$renewal_order) {
+                return;
+            }
+
+            if ($renewal_order->is_paid()) {
+                $renewal_order->add_order_note('High Star: renewal order is already paid — no charge made.');
+                return;
+            }
+
+            $amount = (int) round((float) $amount_to_charge * 100);
+            if ($amount <= 0) {
+                $renewal_order->payment_complete();
+                return;
+            }
+
+            // Per-order lock so two overlapping scheduler runs can't both charge.
+            // add_option() fails when the row exists, so only one run gets it.
+            $order_id = $renewal_order->get_id();
+            $lock_key = 'hsbt_wcs_renewal_lock_' . $order_id;
+            if (!add_option($lock_key, time(), '', 'no')) {
+                $locked_at = (int) get_option($lock_key);
+                if ($locked_at && (time() - $locked_at) < 10 * MINUTE_IN_SECONDS) {
+                    $renewal_order->add_order_note('High Star: a renewal charge for this order is already in progress — duplicate run skipped.');
+                    return;
+                }
+                update_option($lock_key, time(), 'no'); // stale lock from a crashed run
+            }
+
+            try {
+                $this->charge_subscription_renewal($amount, $renewal_order);
+            } finally {
+                delete_option($lock_key);
+            }
+        }
+
+        private function charge_subscription_renewal($amount, $renewal_order) {
+            $order_id = $renewal_order->get_id();
+
+            if (empty($this->bt_private_key) || empty($this->connected_account_id)) {
+                $renewal_order->update_status('failed', 'High Star: renewal payment failed — payment gateway is not configured.');
+                return;
+            }
+
+            $token_id = $this->get_wcs_renewal_token($renewal_order);
+            if ($token_id === '') {
+                $renewal_order->update_status('failed', 'High Star: renewal payment failed — no saved card found for this subscription.');
+                return;
+            }
+
+            $subscription_id = $this->get_wcs_renewal_subscription_id($renewal_order);
+            $currency        = strtolower($renewal_order->get_currency());
+            $billing_name    = $this->get_customer_name($renewal_order);
+
+            $payload = array(
+                'account_id'        => $this->connected_account_id,
+                'private_proxy_key' => $this->bt_private_key,
+                'saved_token_id'    => $token_id,
+
+                'amount'      => $amount,
+                'currency'    => $currency,
+                'order_id'    => (string) $order_id,
+                'order_key'   => $renewal_order->get_order_key(),
+                'order_total' => (string) $renewal_order->get_total(),
+
+                // No shopper IP: renewals run unattended (WP-Cron / Action
+                // Scheduler), where the request IP is not the customer.
+
+                'customer_data' => array(
+                    'id'    => (string) $renewal_order->get_customer_id(),
+                    'name'  => $billing_name,
+                    'email' => $renewal_order->get_billing_email(),
+                    'phone' => $renewal_order->get_billing_phone(),
+                ),
+
+                'billing_data' => array(
+                    'first_name'  => $renewal_order->get_billing_first_name(),
+                    'last_name'   => $renewal_order->get_billing_last_name(),
+                    'name'        => $billing_name,
+                    'email'       => $renewal_order->get_billing_email(),
+                    'phone'       => $renewal_order->get_billing_phone(),
+                    'address'     => $this->get_plain_billing_address($renewal_order),
+                    'line1'       => $renewal_order->get_billing_address_1(),
+                    'line2'       => $renewal_order->get_billing_address_2(),
+                    'city'        => $renewal_order->get_billing_city(),
+                    'state'       => $renewal_order->get_billing_state(),
+                    'postal_code' => $renewal_order->get_billing_postcode(),
+                    'country'     => $renewal_order->get_billing_country(),
+                ),
+
+                'shipping_data' => array(
+                    'name'        => $this->get_shipping_name($renewal_order),
+                    'phone'       => $renewal_order->get_billing_phone(),
+                    'address'     => $this->get_plain_shipping_address($renewal_order),
+                    'line1'       => $renewal_order->get_shipping_address_1() ? $renewal_order->get_shipping_address_1() : $renewal_order->get_billing_address_1(),
+                    'line2'       => $renewal_order->get_shipping_address_2() ? $renewal_order->get_shipping_address_2() : $renewal_order->get_billing_address_2(),
+                    'city'        => $renewal_order->get_shipping_city() ? $renewal_order->get_shipping_city() : $renewal_order->get_billing_city(),
+                    'state'       => $renewal_order->get_shipping_state() ? $renewal_order->get_shipping_state() : $renewal_order->get_billing_state(),
+                    'postal_code' => $renewal_order->get_shipping_postcode() ? $renewal_order->get_shipping_postcode() : $renewal_order->get_billing_postcode(),
+                    'country'     => $renewal_order->get_shipping_country() ? $renewal_order->get_shipping_country() : $renewal_order->get_billing_country(),
+                    'method'      => $renewal_order->get_shipping_method(),
+                ),
+
+                'metadata' => array(
+                    'woo_order_id'        => (string) $order_id,
+                    'payment_source'      => 'WooCommerce',
+                    'gateway'             => 'High Star Payment Gateway',
+                    'charge_type'         => 'direct_charge',
+                    'connected_account'   => $this->connected_account_id,
+                    'customer_email'      => $this->clean_meta_value($renewal_order->get_billing_email()),
+                    'order_currency'      => $this->clean_meta_value($renewal_order->get_currency()),
+                    'order_total'         => $this->clean_meta_value($renewal_order->get_total()),
+                    'wcs_renewal'         => 'true',
+                    'wcs_subscription_id' => $subscription_id,
+                ),
+
+                'line_items'    => $this->get_line_items_payload($renewal_order),
+                'order_details' => $this->get_order_details_payload($renewal_order),
+
+                // Fresh per attempt: a WooCommerce retry of the same renewal order
+                // is a new attempt. The backend still refuses to charge an order
+                // that already has a successful charge.
+                'payment_nonce' => 'wcs_' . $order_id . '_' . wp_generate_uuid4(),
+
+                'wc_subscription' => array(
+                    'renewal'         => true,
+                    'subscription_id' => $subscription_id,
+                ),
+            );
+
+            $api_result = $this->call_highstar_backend($payload, $renewal_order, $this->get_renewal_api_url());
+            $result     = isset($api_result['result']) && is_array($api_result['result']) ? $api_result['result'] : array();
+            $status     = !empty($result['status']) ? $result['status'] : '';
+
+            if (
+                !empty($api_result['success']) &&
+                !empty($result['success']) &&
+                in_array($status, array('succeeded', 'processing'), true)
+            ) {
+                $payment_intent_id = !empty($result['payment_intent_id']) ? $result['payment_intent_id'] : '';
+                $app_fee_amount    = isset($result['application_fee_amount']) ? (int) $result['application_fee_amount'] : 0;
+
+                $renewal_order->add_order_note('High Star: subscription renewal charged to the saved card. Stripe status: ' . $status);
+                if ($app_fee_amount > 0) {
+                    $renewal_order->add_order_note(
+                        'Application fee amount: ' . wc_price($app_fee_amount / 100, array('currency' => strtoupper($currency)))
+                    );
+                }
+                $renewal_order->payment_complete($payment_intent_id);
+                return;
+            }
+
+            $message = !empty($api_result['message'])
+                ? $api_result['message']
+                : $this->get_error_message($result, 'Renewal payment failed.');
+            if ($status !== '') {
+                $message .= ' Stripe status: ' . $status;
+            }
+
+            $renewal_order->update_status('failed', 'High Star: subscription renewal payment failed: ' . $message);
+        }
+
+        /**
+         * WooCommerce Subscriptions → the customer paid a failed renewal order
+         * with a new card: copy that card's token onto the subscription so the
+         * next renewals use it.
+         * Hook: woocommerce_subscription_failing_payment_method_updated_{gateway id}.
+         */
+        public function update_failing_payment_method($subscription, $renewal_order) {
+            $token_id = $renewal_order ? $renewal_order->get_meta(self::WCS_TOKEN_META, true) : '';
+            if (!empty($token_id) && $subscription) {
+                $subscription->update_meta_data(self::WCS_TOKEN_META, $token_id);
+                $subscription->save();
+            }
+        }
+
+        /**
+         * WooCommerce Subscriptions hides every gateway that does not support
+         * 'subscription_payment_method_change_customer' when the customer pays a
+         * FAILED renewal at checkout — which would leave them no way to pay with
+         * a new card. Report that support only in exactly that situation (the
+         * normal checkout form, which saves the new card), so the separate
+         * My Account "Change payment method" screen stays switched off.
+         * Every other feature check is unchanged.
+         */
+        public function supports($feature) {
+            if ('subscription_payment_method_change_customer' === $feature && $this->is_wcs_failed_renewal_checkout()) {
+                return true;
+            }
+
+            return parent::supports($feature);
+        }
+
+        /** True on the checkout page / checkout AJAX while the cart holds a failed renewal. */
+        private function is_wcs_failed_renewal_checkout() {
+            if (!$this->wcs_support_active() || !function_exists('wcs_cart_contains_failed_renewal_order_payment')) {
+                return false;
+            }
+
+            // Conditional tags only work once the main query has run.
+            if (!did_action('wp') || !empty($_GET['change_payment_method'])) {
+                return false;
+            }
+
+            if (!function_exists('is_checkout') || !is_checkout()) {
+                return false;
+            }
+
+            if (function_exists('is_wc_endpoint_url') && is_wc_endpoint_url('order-pay')) {
+                return false;
+            }
+
+            if (!function_exists('WC') || !WC()->cart) {
+                return false;
+            }
+
+            return (bool) wcs_cart_contains_failed_renewal_order_payment();
         }
 
         /**
@@ -610,8 +998,10 @@ function hsbt_init_gateway() {
             );
         }
 
-        private function call_highstar_backend($payload, $order) {
-            $api_url = esc_url_raw($this->highstar_api_url);
+        private function call_highstar_backend($payload, $order, $api_url = null) {
+            // Checkout always uses the default endpoint; only subscription
+            // renewals pass the renewal endpoint.
+            $api_url = esc_url_raw($api_url ? $api_url : $this->highstar_api_url);
 
             $headers = array(
                 'Content-Type' => 'application/json',
@@ -694,6 +1084,34 @@ function hsbt_init_gateway() {
             ) {
                 wc_add_notice('Payment gateway is not configured.', 'error');
                 return array('result' => 'failure');
+            }
+
+            // WooCommerce Subscriptions order (only possible when the opt-in
+            // setting is on). Always false otherwise, so the checks below are
+            // skipped and the normal flow is unchanged.
+            $is_wcs_order = $this->is_wcs_order($order);
+
+            if ($is_wcs_order) {
+                // Renewals can only be charged if the card was saved — don't take
+                // a subscription order without it.
+                if (empty($reusable_token_id)) {
+                    wc_add_notice('We could not save your card for future subscription payments. Please try again.', 'error');
+                    return array('result' => 'failure');
+                }
+
+                // Nothing due today (e.g. free trial): save the card, no charge.
+                if ((float) $order->get_total() <= 0) {
+                    $this->save_wcs_payment_token($order, $reusable_token_id);
+                    $order->add_order_note('High Star: card saved for subscription renewals (no payment due today).');
+                    $order->payment_complete();
+
+                    WC()->cart->empty_cart();
+
+                    return array(
+                        'result'   => 'success',
+                        'redirect' => $this->get_return_url($order),
+                    );
+                }
             }
 
             $amount   = (int) round((float) $order->get_total() * 100);
@@ -789,7 +1207,9 @@ function hsbt_init_gateway() {
             // `recurring` block so the backend registers the subscription and stores
             // the reusable payment reference AFTER the initial charge succeeds.
             // Non-VIP orders never include it, so the one-time flow is unchanged.
-            $vip_product = $this->get_first_vip_product($order);
+            // WooCommerce Subscriptions orders never include it either: WooCommerce
+            // bills those renewals itself, so VIP must not bill them a second time.
+            $vip_product = $is_wcs_order ? null : $this->get_first_vip_product($order);
             if ($vip_product) {
                 $payload['recurring'] = array(
                     'is_recurring'      => true,
@@ -842,6 +1262,12 @@ function hsbt_init_gateway() {
             }
 
             if (in_array($stripe_status, array('succeeded', 'processing'), true)) {
+                // Save the card on the subscription(s) BEFORE payment_complete(),
+                // which is when WooCommerce Subscriptions activates them.
+                if ($is_wcs_order) {
+                    $this->save_wcs_payment_token($order, $reusable_token_id);
+                }
+
                 $order->payment_complete($payment_intent_id);
                 $order->add_order_note('Payment successful through High Star backend. Stripe PaymentIntent: ' . $payment_intent_id);
 
